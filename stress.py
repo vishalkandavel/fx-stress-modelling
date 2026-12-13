@@ -1,85 +1,86 @@
-import pandas as pd
+import bisect
+from pathlib import Path
+
 import numpy as np
+import pandas as pd
+from scipy.stats import rankdata
 
-fx = pd.read_csv(
-    "BRICS_FX_Raw_Data.csv",
-    index_col=0,
-    parse_dates=True
-)
+ROOT = Path(__file__).resolve().parent
 
-countries = [
-    "Brazil",
-    "Russia",
-    "India",
-    "China",
-    "SouthAfrica"
-]
-
-fx = fx[countries].dropna()
-
-returns = np.log(fx / fx.shift(1))
-abs_returns = returns.abs()
-
-volatility = returns.rolling(20).std()
-
-rolling_min = fx.rolling(21).min()
-depreciation_stress = fx / rolling_min - 1
+COUNTRIES = ["Brazil", "Russia", "India", "China", "SouthAfrica"]
+VOL_WINDOW = 20        # trading days for realised volatility
+CMAX_WINDOW = 21       # trading days for the cumulative depreciation measure
+PRE_RECURSION = 500    # observations transformed on a fixed sample first
 
 
-def expanding_cdf(series):
-    result = pd.Series(index=series.index, dtype=float)
-    history = []
+def recursive_cdf(series):
+  
+    clean = series.dropna()
+    if clean.empty:
+        return pd.Series(index=series.index, dtype=float)
 
-    for date in series.index:
-        value = series.loc[date]
+    values = clean.to_numpy(dtype=float)
+    n = len(values)
+    out = np.full(n, np.nan)
 
-        if pd.isna(value):
-            continue
+    head = min(PRE_RECURSION, n)
+    out[:head] = rankdata(values[:head], method="average") / head
 
-        history.append(value)
-        result.loc[date] = np.mean(np.array(history) <= value)
+    history = sorted(values[:head])
+    for i in range(head, n):
+        x = values[i]
+        below = bisect.bisect_left(history, x)
+        bisect.insort(history, x)
+        at_or_below = bisect.bisect_right(history, x)
+        out[i] = 0.5 * (below + at_or_below) / (i + 1)
 
-    return result
+    return pd.Series(out, index=clean.index).reindex(series.index)
 
 
-cdf_returns = abs_returns.apply(expanding_cdf)
-cdf_volatility = volatility.apply(expanding_cdf)
-cdf_depreciation = depreciation_stress.apply(expanding_cdf)
+def indicators(rate):
+    """The three raw stress indicators for one currency."""
+    rate = rate.dropna()
+    log_return = np.log(rate / rate.shift(1))
+    return pd.DataFrame({
+        "AbsReturn": log_return.abs(),
+        "Volatility": log_return.rolling(VOL_WINDOW).std(),
+        "Depreciation": rate / rate.rolling(CMAX_WINDOW).min() - 1.0,
+    })
 
-country_stress = (
-    cdf_returns +
-    cdf_volatility +
-    cdf_depreciation
-) / 3
 
-country_stress = country_stress.dropna()
+def main():
+    fx = pd.read_csv(ROOT / "BRICS_FX_Raw_Data.csv", index_col=0, parse_dates=True)
+    fx = fx[COUNTRIES].sort_index()
 
-stress_scores = pd.DataFrame(index=country_stress.index)
+    detail = {}
+    stress = {}
 
-for country in countries:
+    # Each country is processed on its own calendar, so one missing quote does
+    # not delete the day for everybody and Russia's late start does not
+    # truncate the other four.
+    for country in COUNTRIES:
+        raw = indicators(fx[country])
+        cdf = raw.apply(recursive_cdf)
 
-    stress_scores[f"{country}_Abs_Return"] = abs_returns[country]
-    stress_scores[f"{country}_Volatility"] = volatility[country]
-    stress_scores[f"{country}_Depreciation"] = depreciation_stress[country]
+        for name in raw.columns:
+            detail[f"{country}_{name}"] = raw[name]
+            detail[f"{country}_{name}_CDF"] = cdf[name]
 
-    stress_scores[f"{country}_Return_CDF"] = cdf_returns[country]
-    stress_scores[f"{country}_Volatility_CDF"] = cdf_volatility[country]
-    stress_scores[f"{country}_Depreciation_CDF"] = cdf_depreciation[country]
+        # Equal weights inside the sub-index: the three indicators are treated
+        # as complements, not substitutes.
+        stress[country] = cdf.mean(axis=1, skipna=False)
 
-    stress_scores[f"{country}_FX_Stress"] = country_stress[country]
+    stress = pd.DataFrame(stress)[COUNTRIES].dropna(how="all")
 
-stress_scores.to_csv(
-    "BRICS_FX_Stress_Scores_ExpandingCDF.csv"
-)
+    pd.DataFrame(detail).to_csv(ROOT / "BRICS_FX_Stress_Indicators.csv")
+    stress.to_csv(ROOT / "BRICS_Country_FX_Stress.csv")
 
-country_stress.to_csv(
-    "BRICS_Country_FX_Stress_ExpandingCDF.csv"
-)
+    print("Country FX stress sub-indices")
+    print(stress.describe().round(3).T)
+    print("\nFirst valid observation")
+    print(stress.apply(lambda s: s.first_valid_index()))
+    print("\nSaved BRICS_Country_FX_Stress.csv and BRICS_FX_Stress_Indicators.csv")
 
-print(country_stress.head())
-print(country_stress.tail())
-print(country_stress.describe())
 
-print("\nSaved:")
-print("BRICS_FX_Stress_Scores_ExpandingCDF.csv")
-print("BRICS_Country_FX_Stress_ExpandingCDF.csv")
+if __name__ == "__main__":
+    main()
